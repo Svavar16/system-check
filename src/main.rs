@@ -213,7 +213,7 @@ fn load_env_file() {
         Err(e) if e.not_found() => {}
         // Don't print the offending line: it may contain a webhook URL, which is a secret.
         Err(dotenvy::Error::LineParse(..)) =>
-            eprintln!("warning: could not read {ENV_FILE}: a line isn't KEY=value (check for an unclosed quote)"),
+            eprintln!("warning: could not read {ENV_FILE}: a line isn't KEY=value (values with spaces need quotes, e.g. SERVER_NAME=\"web 1\")"),
         Err(e) => eprintln!("warning: could not read {ENV_FILE}: {e}"),
     }
 }
