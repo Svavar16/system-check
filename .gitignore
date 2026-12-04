@@ -1,9 +1,6 @@
 # Build output
 /target
 
-# Runtime data written by syswatch
-ram_peaks.txt
-
 # Local settings files that may contain webhook URLs
 .env
 *.env

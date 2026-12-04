@@ -1,4 +1,5 @@
-//! syswatch: posts system stats (RAM, peak RAM, disk, CPU) to Discord, Slack and/or Microsoft Teams.
+//! syswatch: posts a short daily report (max RAM, disk space) to Discord, Slack and/or
+//! Microsoft Teams, and alerts right away when a disk gets low.
 //!
 //! Config via environment variables (set at least one webhook; each can hold several
 //! comma-separated URLs):
@@ -7,17 +8,24 @@
 //!   TEAMS_WEBHOOK_URL    Teams Workflows webhook ("When a Teams webhook request is received")
 //!   SERVER_NAME          label shown in messages (default: the machine's hostname)
 //!   REPORT_AT            local time of the daily report, HH:MM (default 22:00)
-//!   SAMPLE_EVERY_SECS    how often to sample RAM for the peak (default 5)
+//!   SAMPLE_EVERY_SECS    how often to sample RAM for the max (default 5)
 //!   DISK_ALERT_PCT       alert when any disk drops below this % free (default 10)
-//!   KEEP_DAYS            days of peak history kept on disk (default 2)
 
-use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveTime};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveTime};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, env, fs, thread, time::Duration};
-use sysinfo::{Disks, System};
+use std::{collections::HashSet, env, ffi::OsStr, thread, time::Duration};
+use sysinfo::{Disk, Disks, System};
+use ureq::Agent;
 
-/// One line per day: "<YYYY-MM-DD> <peak RAM bytes>". Days older than KEEP_DAYS are deleted.
-const PEAKS_FILE: &str = "ram_peaks.txt";
+/// How long one webhook post may take before it's given up on.
+const POST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// At most this many disks are listed in a report, so it stays short.
+const MAX_DISK_LINES: usize = 15;
+
+/// Discord rejects a message longer than this; Slack truncates long text.
+const DISCORD_CONTENT_MAX: usize = 2000;
+const SLACK_TEXT_MAX: usize = 3000;
 
 // ---------- small helpers ----------
 
@@ -25,8 +33,60 @@ fn gb(bytes: u64) -> f64 {
     bytes as f64 / 1024.0 / 1024.0 / 1024.0
 }
 
+fn pct(part: u64, whole: u64) -> f64 {
+    if whole == 0 { 0.0 } else { part as f64 / whole as f64 * 100.0 }
+}
+
+/// Reads a whole-number setting. If it's set but not a number, warns and uses `default`.
 fn env_u64(key: &str, default: u64) -> u64 {
-    env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    match env::var(key) {
+        Ok(v) if !v.trim().is_empty() => v.trim().parse().unwrap_or_else(|_| {
+            eprintln!("warning: {key}={v:?} is not a whole number; using {default}");
+            default
+        }),
+        _ => default,
+    }
+}
+
+/// Like `env_u64`, but a value below `min` is raised to `min` with a warning.
+fn env_u64_min(key: &str, default: u64, min: u64) -> u64 {
+    let v = env_u64(key, default);
+    if v < min {
+        eprintln!("warning: {key} must be at least {min}; using {min}");
+        return min;
+    }
+    v
+}
+
+/// Shortens `s` to at most `max` characters, ending in "…" if anything was cut.
+fn clip(s: String, max: usize) -> String {
+    if s.chars().count() <= max { return s; }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Disks worth watching: real filesystems, one entry per device, container layers skipped.
+fn watched_disks(disks: &Disks) -> Vec<&Disk> {
+    let mut list: Vec<&Disk> = disks.iter()
+        .filter(|d| d.total_space() > 0)
+        // Docker and Podman mount a layer per container; those aren't real disks.
+        .filter(|d| d.file_system() != OsStr::new("overlay") && d.file_system() != OsStr::new("fuse-overlayfs"))
+        .filter(|d| {
+            let m = d.mount_point();
+            !m.starts_with("/var/lib/docker") && !m.starts_with("/var/lib/containers")
+        })
+        .collect();
+    // A device can be mounted more than once (e.g. btrfs subvolumes at / and /home).
+    // Keep only its shortest mount point. Windows disk names are labels, not devices,
+    // so they can repeat across real disks and aren't used for this there.
+    if cfg!(not(windows)) {
+        list.sort_by_key(|d| d.mount_point().as_os_str().len());
+        let mut seen = HashSet::new();
+        list.retain(|d| seen.insert(d.name().to_owned()));
+    }
+    list.sort_by(|a, b| a.mount_point().cmp(b.mount_point()));
+    list
 }
 
 /// Next local time the clock reads `at`, strictly after `now`.
@@ -40,28 +100,15 @@ fn next_report_after(now: DateTime<Local>, at: NaiveTime) -> DateTime<Local> {
     }
 }
 
-// ---------- peak history (kept for KEEP_DAYS only) ----------
-
-fn load_peaks() -> BTreeMap<NaiveDate, u64> {
-    fs::read_to_string(PEAKS_FILE).unwrap_or_default().lines()
-        .filter_map(|l| {
-            let (d, v) = l.split_once(' ')?;
-            Some((NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()?, v.parse().ok()?))
-        })
-        .collect()
-}
-
-fn save_peaks(peaks: &BTreeMap<NaiveDate, u64>) {
-    let text: String = peaks.iter().map(|(d, v)| format!("{d} {v}\n")).collect();
-    let _ = fs::write(PEAKS_FILE, text);
-}
-
-/// Drops days older than `keep_days` (today counts as day 1). Returns true if anything was removed.
-fn prune_peaks(peaks: &mut BTreeMap<NaiveDate, u64>, today: NaiveDate, keep_days: i64) -> bool {
-    let oldest_kept = today - ChronoDuration::days(keep_days - 1);
-    let before = peaks.len();
-    peaks.retain(|d, _| *d >= oldest_kept);
-    peaks.len() != before
+/// A short description of the machine, shown next to its name: the hostname (when
+/// SERVER_NAME differs from it) and the operating system, e.g. "web-01 · Ubuntu 24.04 LTS".
+fn machine_info(server: &str) -> String {
+    let mut parts = Vec::new();
+    if let Ok(host) = System::host_name() {
+        if host != server { parts.push(host); }
+    }
+    if let Ok(os) = System::long_os_version() { parts.push(os); }
+    parts.join(" · ")
 }
 
 // ---------- messages, formatted per platform ----------
@@ -85,50 +132,33 @@ fn load_targets() -> Vec<Target> {
     targets
 }
 
-/// A daily stats report, independent of where it's sent.
+/// The daily report, independent of where it's sent.
 struct Report {
-    title: String,
-    fields: Vec<(String, String)>, // short name/value pairs
-    disks: Vec<String>,            // one line per disk
+    server: String,
+    info: String,              // hostname / OS, may be empty
+    max_ram: String,           // e.g. "9.2 of 15.4 GB (60%)"
+    disks: Vec<(String, String)>, // (mount point, "716.6 of 928.9 GB free (77%)")
+    more_disks: usize,         // disks left out to keep the message short
 }
 
 /// A low-disk alert, independent of where it's sent.
 struct Alert { server: String, mount: String, free_gb: f64, free_pct: f64 }
 
 fn report_payload(kind: Kind, r: &Report) -> Value {
+    // Bold and code markers per platform; Teams cards don't render inline code.
+    let (b, c) = match kind { Kind::Discord => ("**", "`"), Kind::Slack => ("*", "`"), Kind::Teams => ("**", "") };
+    let mut title = format!("📊 {b}{}{b}", r.server);
+    if !r.info.is_empty() { title += &format!(" · {}", r.info); }
+    let mut lines = vec![title, format!("Max RAM: {}", r.max_ram)];
+    lines.extend(r.disks.iter().map(|(m, d)| format!("Disk {c}{m}{c}: {d}")));
+    if r.more_disks > 0 { lines.push(format!("… and {} more disks", r.more_disks)); }
+
     match kind {
-        Kind::Discord => {
-            let mut fields: Vec<Value> = r.fields.iter()
-                .map(|(n, v)| json!({ "name": n, "value": v, "inline": true }))
-                .collect();
-            let disks: Vec<String> = r.disks.iter().map(|d| format!("`{d}`")).collect();
-            fields.push(json!({ "name": "Disks", "value": disks.join("\n"), "inline": false }));
-            json!({ "embeds": [{ "title": format!("📊 {}", r.title), "color": 0x5865F2, "fields": fields }] })
-        }
-        Kind::Slack => {
-            let fields: Vec<Value> = r.fields.iter()
-                .map(|(n, v)| json!({ "type": "mrkdwn", "text": format!("*{n}*\n{v}") }))
-                .collect();
-            let disks: Vec<String> = r.disks.iter().map(|d| format!("`{d}`")).collect();
-            json!({
-                "text": format!("📊 {}", r.title), // fallback for notifications
-                "blocks": [
-                    { "type": "header", "text": { "type": "plain_text", "text": format!("📊 {}", r.title) } },
-                    { "type": "section", "fields": fields },
-                    { "type": "section", "text": { "type": "mrkdwn", "text": format!("*Disks*\n{}", disks.join("\n")) } },
-                ]
-            })
-        }
-        Kind::Teams => {
-            let mut facts: Vec<Value> = r.fields.iter()
-                .map(|(n, v)| json!({ "title": n, "value": v }))
-                .collect();
-            facts.extend(r.disks.iter().map(|d| json!({ "title": "Disk", "value": d })));
-            teams_card(vec![
-                json!({ "type": "TextBlock", "text": format!("📊 {}", r.title), "weight": "Bolder", "size": "Medium", "wrap": true }),
-                json!({ "type": "FactSet", "facts": facts }),
-            ])
-        }
+        Kind::Discord => json!({ "content": clip(lines.join("\n"), DISCORD_CONTENT_MAX) }),
+        Kind::Slack => json!({ "text": clip(lines.join("\n"), SLACK_TEXT_MAX) }),
+        Kind::Teams => teams_card(lines.iter()
+            .map(|l| json!({ "type": "TextBlock", "text": l, "wrap": true, "spacing": "None" }))
+            .collect()),
     }
 }
 
@@ -161,9 +191,9 @@ fn teams_card(body: Vec<Value>) -> Value {
     })
 }
 
-fn send_all(targets: &[Target], make: impl Fn(Kind) -> Value) {
+fn send_all(agent: &Agent, targets: &[Target], make: impl Fn(Kind) -> Value) {
     for t in targets {
-        if let Err(e) = ureq::post(&t.url).send_json(&make(t.kind)) {
+        if let Err(e) = agent.post(&t.url).send_json(&make(t.kind)) {
             let name = match t.kind { Kind::Discord => "Discord", Kind::Slack => "Slack", Kind::Teams => "Teams" };
             eprintln!("failed to post to {name}: {e}");
         }
@@ -180,21 +210,27 @@ fn main() {
     }
     let server = env::var("SERVER_NAME").ok().filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| System::host_name().unwrap_or_else(|_| "unknown".into()));
-    let report_at = env::var("REPORT_AT").ok()
-        .and_then(|v| NaiveTime::parse_from_str(&v, "%H:%M").ok())
-        .unwrap_or(NaiveTime::from_hms_opt(22, 0, 0).unwrap());
-    let sample_every = Duration::from_secs(env_u64("SAMPLE_EVERY_SECS", 5));
+    let info = machine_info(&server);
+    let default_at = NaiveTime::from_hms_opt(22, 0, 0).unwrap();
+    let report_at = match env::var("REPORT_AT") {
+        Ok(v) if !v.trim().is_empty() => NaiveTime::parse_from_str(v.trim(), "%H:%M").unwrap_or_else(|_| {
+            eprintln!("warning: REPORT_AT={v:?} is not a 24-hour HH:MM time; using 22:00");
+            default_at
+        }),
+        _ => default_at,
+    };
+    let sample_every = Duration::from_secs(env_u64_min("SAMPLE_EVERY_SECS", 5, 1));
     let alert_pct = env_u64("DISK_ALERT_PCT", 10) as f64;
-    let keep_days = env_u64("KEEP_DAYS", 2).max(1) as i64;
+
+    let agent: Agent = Agent::config_builder()
+        .timeout_global(Some(POST_TIMEOUT))
+        .build()
+        .into();
 
     let mut sys = System::new().expect("failed to read system info");
     let mut disks = Disks::new_with_refreshed_list().expect("failed to read disks");
 
-    let mut peaks = load_peaks();
-    if prune_peaks(&mut peaks, Local::now().date_naive(), keep_days) {
-        save_peaks(&peaks);
-    }
-    let mut period_peak: u64 = 0;
+    let mut max_ram: u64 = 0; // highest RAM use since the last report
     let mut alerted_disks: Vec<String> = Vec::new();
 
     // One report goes out at startup so you can see it works, then daily at REPORT_AT.
@@ -204,30 +240,19 @@ fn main() {
 
     loop {
         sys.refresh_memory();
-        sys.refresh_cpu_usage();
-        let used = sys.used_memory();
-        period_peak = period_peak.max(used);
-
-        // Record today's peak, and delete history older than KEEP_DAYS.
-        let today = Local::now().date_naive();
-        let pruned = prune_peaks(&mut peaks, today, keep_days);
-        let todays = peaks.entry(today).or_insert(0);
-        if used > *todays || pruned {
-            *todays = (*todays).max(used);
-            save_peaks(&peaks);
-        }
+        max_ram = max_ram.max(sys.used_memory());
 
         // Low-disk alerts (once per disk until it recovers).
         disks.refresh(true);
-        for d in disks.iter() {
-            if d.total_space() == 0 { continue; }
+        let watched = watched_disks(&disks);
+        for d in &watched {
             let mount = d.mount_point().display().to_string();
-            let free_pct = d.available_space() as f64 / d.total_space() as f64 * 100.0;
+            let free_pct = pct(d.available_space(), d.total_space());
             let already = alerted_disks.contains(&mount);
             if free_pct < alert_pct && !already {
                 let alert = Alert { server: server.clone(), mount: mount.clone(),
                     free_gb: gb(d.available_space()), free_pct };
-                send_all(&targets, |k| alert_payload(k, &alert));
+                send_all(&agent, &targets, |k| alert_payload(k, &alert));
                 alerted_disks.push(mount);
             } else if free_pct >= alert_pct && already {
                 alerted_disks.retain(|n| n != &mount);
@@ -236,24 +261,19 @@ fn main() {
 
         if Local::now() >= next_report {
             let total = sys.total_memory();
-            let window_peak = peaks.values().copied().max().unwrap_or(used);
             let report = Report {
-                title: server.clone(),
-                fields: vec![
-                    ("RAM now".into(), format!("{:.1} / {:.1} GB ({:.0}%)",
-                        gb(used), gb(total), used as f64 / total as f64 * 100.0)),
-                    ("Peak (since last report)".into(), format!("{:.1} GB", gb(period_peak))),
-                    (format!("Peak (last {keep_days} days)"), format!("{:.1} GB", gb(window_peak))),
-                    ("CPU".into(), format!("{:.0}%", sys.global_cpu_usage())),
-                ],
-                disks: disks.iter()
-                    .filter(|d| d.total_space() > 0)
-                    .map(|d| format!("{} {:.1} / {:.1} GB free",
-                        d.mount_point().display(), gb(d.available_space()), gb(d.total_space())))
+                server: server.clone(),
+                info: info.clone(),
+                max_ram: format!("{:.1} of {:.1} GB ({:.0}%)", gb(max_ram), gb(total), pct(max_ram, total)),
+                disks: watched.iter().take(MAX_DISK_LINES)
+                    .map(|d| (d.mount_point().display().to_string(),
+                        format!("{:.1} of {:.1} GB free ({:.0}%)", gb(d.available_space()),
+                            gb(d.total_space()), pct(d.available_space(), d.total_space()))))
                     .collect(),
+                more_disks: watched.len().saturating_sub(MAX_DISK_LINES),
             };
-            send_all(&targets, |k| report_payload(k, &report));
-            period_peak = 0;
+            send_all(&agent, &targets, |k| report_payload(k, &report));
+            max_ram = 0;
             next_report = next_report_after(Local::now(), report_at);
         }
 

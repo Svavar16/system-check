@@ -1,6 +1,17 @@
 # syswatch
 
-Posts a daily report of RAM use, RAM peaks, disk space and CPU load to Discord, Slack and/or Microsoft Teams, and alerts right away when a disk gets low. One report also goes out at startup so you can check it's working.
+Posts a short daily report to Discord, Slack and/or Microsoft Teams, and alerts right away when a disk gets low. One report also goes out at startup so you can check it's working.
+
+Each report is a few lines: the server's name, hostname and operating system, the highest RAM use since the last report, and the free space on each disk:
+
+```
+📊 web-1 · fedora · Linux (Fedora Linux 44)
+Max RAM: 12.7 of 15.4 GB (82%)
+Disk /: 716.6 of 928.9 GB free (77%)
+Disk /boot: 1.0 of 1.9 GB free (51%)
+```
+
+The hostname is left out when it's the same as `SERVER_NAME`.
 
 ## 1. Get a webhook URL
 
@@ -39,11 +50,14 @@ $env:DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/..."; $env:SERVER_NAM
 | `TEAMS_WEBHOOK_URL` | – | Teams Workflows webhook(s) |
 | `SERVER_NAME` | hostname | Label shown in every message |
 | `REPORT_AT` | 22:00 | Local time of the daily report (24-hour HH:MM) |
-| `SAMPLE_EVERY_SECS` | 5 | How often RAM is sampled for peak tracking |
+| `SAMPLE_EVERY_SECS` | 5 | How often RAM use is checked for the max |
 | `DISK_ALERT_PCT` | 10 | Alert when a disk falls below this % free |
-| `KEEP_DAYS` | 2 | Days of RAM-peak history kept on disk |
 
 Set at least one webhook. Each webhook variable can hold several URLs separated by commas, for example two Discord channels.
+
+If a setting can't be read (for example `REPORT_AT=9:30pm`), syswatch prints a warning at startup and uses the default instead.
+
+Container layers from Docker and Podman are left out of the disk list, and a disk mounted in several places (such as btrfs at `/` and `/home`) is listed once.
 
 ## Several servers
 
@@ -114,10 +128,7 @@ After=network-online.target
 [Service]
 ExecStart=/usr/local/bin/syswatch
 EnvironmentFile=/etc/syswatch/syswatch.env
-# ram_peaks.txt is written to the working directory
-WorkingDirectory=/var/lib/syswatch
 DynamicUser=yes
-StateDirectory=syswatch
 Restart=on-failure
 RestartSec=10
 
@@ -144,14 +155,12 @@ scp target/release/syswatch user@server:/tmp/
 ssh user@server 'sudo install -m 755 /tmp/syswatch /usr/local/bin/syswatch && sudo systemctl restart syswatch'
 ```
 
-The RAM-peak history in `/var/lib/syswatch/ram_peaks.txt` is kept across restarts and updates.
-
 To keep track of releases, raise `version` in `Cargo.toml` and tag it, for example `git tag v0.2.0`.
 
 ### Windows
 
-Build with `cargo build --release` and copy `syswatch.exe` to the server. To start it at boot, use Task Scheduler: create a task with the trigger **At startup**, the action **Start a program** pointing to `syswatch.exe`, and **Start in** set to the folder where `ram_peaks.txt` should go. Set the webhook variables as system environment variables (**System Properties → Environment Variables**).
+Build with `cargo build --release` and copy `syswatch.exe` to the server. To start it at boot, use Task Scheduler: create a task with the trigger **At startup**, the action **Start a program** pointing to `syswatch.exe`. Set the webhook variables as system environment variables (**System Properties → Environment Variables**).
 
 ## Stored data
 
-Each day's RAM peak is saved to `ram_peaks.txt` next to where you run it, one line per day. Days older than `KEEP_DAYS` are deleted automatically, so the file never holds more than 2 lines by default. Messages already posted to Discord, Slack or Teams are never deleted.
+syswatch doesn't write any files. The max RAM figure is kept in memory, so after a restart it counts from the restart. Messages already posted to Discord, Slack or Teams are never deleted.
