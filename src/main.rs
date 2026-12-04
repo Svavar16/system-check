@@ -196,9 +196,10 @@ fn teams_card(body: Vec<Value>) -> Value {
 
 fn send_all(agent: &Agent, targets: &[Target], make: impl Fn(Kind) -> Value) {
     for t in targets {
-        if let Err(e) = agent.post(&t.url).send_json(&make(t.kind)) {
-            let name = match t.kind { Kind::Discord => "Discord", Kind::Slack => "Slack", Kind::Teams => "Teams" };
-            eprintln!("failed to post to {name}: {e}");
+        let name = match t.kind { Kind::Discord => "Discord", Kind::Slack => "Slack", Kind::Teams => "Teams" };
+        match agent.post(&t.url).send_json(&make(t.kind)) {
+            Ok(_) => println!("posted to {name}"),
+            Err(e) => eprintln!("failed to post to {name}: {e}"),
         }
     }
 }
