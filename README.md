@@ -71,67 +71,71 @@ If a setting can't be read (for example `REPORT_AT=9:30pm`), syswatch prints a w
 
 Container layers from Docker and Podman are left out of the disk list, and a disk mounted in several places (such as btrfs at `/` and `/home`) is listed once.
 
-## Several servers
+## Setting it up on your servers
 
-Run one copy per server, each with its own `SERVER_NAME`. They can all share the same webhook URLs, and the name in each message shows which server it's from.
+Run one copy of syswatch on each server you want to watch. Give each one its own `SERVER_NAME` so you can tell their messages apart. They can all post to the same webhook.
 
-## Releasing to a server
+You build syswatch once, on your own computer, and copy the finished program to each server. The servers don't need Rust, Git or this repository.
 
-### 1. Build the release binary
+### Step 1: check what the servers run (once)
 
-```sh
-cargo build --release
-```
-
-The binary is `target/release/syswatch` (`syswatch.exe` on Windows). It is a single file. TLS is built in (rustls), so the server doesn't need OpenSSL or Rust installed. You only copy the binary.
-
-Optional: add this to `Cargo.toml` for a smaller binary:
-
-```toml
-[profile.release]
-strip = true
-lto = true
-```
-
-### 2. Build for a different machine (optional)
-
-A normal build links against your machine's glibc, so it may not run on a server with an older Linux. For a fully static binary that runs on any x86_64 Linux, build against musl:
+On each server, run:
 
 ```sh
-rustup target add x86_64-unknown-linux-musl
-sudo dnf install musl-gcc        # Debian/Ubuntu: sudo apt install musl-tools
-cargo build --release --target x86_64-unknown-linux-musl
-# output: target/x86_64-unknown-linux-musl/release/syswatch
+uname -m          # x86_64 or aarch64
+systemctl --version | head -1
 ```
 
-For ARM servers (e.g. Raspberry Pi, AWS Graviton), the easiest option is [`cross`](https://github.com/cross-rs/cross): `cargo install cross`, then `cross build --release --target aarch64-unknown-linux-musl` (needs Docker or Podman).
+- `x86_64` is the usual case. Use the build in step 2.
+- `aarch64` means an ARM server (e.g. Raspberry Pi, AWS Graviton). See **ARM servers** below.
+- If `systemctl` isn't found, the server doesn't use systemd, and step 4 won't apply.
 
-### 3. Copy it to the server
+### Step 2: build the program (on your computer)
+
+Build a *static* binary. It has everything built in, so it runs on any x86_64 Linux, old or new, whatever the distribution:
 
 ```sh
-scp target/release/syswatch user@server:/tmp/
-ssh user@server 'sudo install -m 755 /tmp/syswatch /usr/local/bin/syswatch'
+rustup target add x86_64-unknown-linux-musl     # only needed the first time
+CC_x86_64_unknown_linux_musl=gcc cargo build --release --target x86_64-unknown-linux-musl
 ```
 
-### 4. Run it as a systemd service (Linux)
+The result is one file: `target/x86_64-unknown-linux-musl/release/syswatch`.
 
-This keeps syswatch running in the background, starts it at boot and restarts it if it crashes.
+(`CC_..._musl=gcc` uses your normal C compiler for the bit of C code in the TLS library. If you've installed `musl-gcc`, for example with `sudo dnf install musl-gcc`, you can leave that part out.)
 
-Put the settings in an environment file that only root can read, because webhook URLs are secrets:
+A plain `cargo build --release` also works, but that binary only runs on servers with a glibc at least as new as your computer's (built on Fedora 44, it needs Ubuntu 22.04+, Debian 12+ or RHEL 9+).
+
+### Step 3: copy it to the server
+
+Do this for each server, replacing `user@server1` with how you log in to it:
+
+```sh
+scp target/x86_64-unknown-linux-musl/release/syswatch user@server1:/tmp/
+ssh user@server1 'sudo install -m 755 /tmp/syswatch /usr/local/bin/syswatch'
+```
+
+### Step 4: set it up as a service (on the server)
+
+Log in to the server (`ssh user@server1`) and do the following. A systemd service keeps syswatch running in the background, starts it at boot and restarts it if it crashes.
+
+**a) The settings file.** This is the server's version of `.env`. Only root can read it, because the webhook URL is a secret. Use a different `SERVER_NAME` on each server:
 
 ```sh
 sudo mkdir -p /etc/syswatch
 sudo tee /etc/syswatch/syswatch.env >/dev/null <<'EOF'
 DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
-SERVER_NAME=web-1
+SERVER_NAME="Server 1"
 REPORT_AT=22:00
 EOF
 sudo chmod 600 /etc/syswatch/syswatch.env
 ```
 
-Create `/etc/systemd/system/syswatch.service`:
+Put quotes around values that contain spaces, like `SERVER_NAME` above.
 
-```ini
+**b) The service.** This creates the service file in one go:
+
+```sh
+sudo tee /etc/systemd/system/syswatch.service >/dev/null <<'EOF'
 [Unit]
 Description=syswatch system report
 Wants=network-online.target
@@ -140,34 +144,90 @@ After=network-online.target
 [Service]
 ExecStart=/usr/local/bin/syswatch
 EnvironmentFile=/etc/syswatch/syswatch.env
+# Runs as a throwaway user with no special rights; syswatch needs none.
 DynamicUser=yes
 Restart=on-failure
 RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
+EOF
 ```
 
-Enable and start it:
+**c) Start it** and have it start at every boot:
 
 ```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now syswatch
-systemctl status syswatch          # check that it's running
-journalctl -u syswatch -f          # follow its logs
 ```
 
-A report should arrive in your channel right after it starts.
-
-### 5. Updating to a new version
+**d) Check that it works:**
 
 ```sh
-cargo build --release
-scp target/release/syswatch user@server:/tmp/
-ssh user@server 'sudo install -m 755 /tmp/syswatch /usr/local/bin/syswatch && sudo systemctl restart syswatch'
+journalctl -u syswatch -n 5
 ```
 
-To keep track of releases, raise `version` in `Cargo.toml` and tag it, for example `git tag v0.2.0`.
+You should see:
+
+```
+syswatch running as "Server 1"; 1 webhook(s); daily report at 22:00
+posted to Discord
+```
+
+and a report should be in your Discord channel. If you see `failed to post to Discord` instead, check the URL in `/etc/syswatch/syswatch.env` and run `sudo systemctl restart syswatch`.
+
+Then repeat steps 3 and 4 for the next server, with its own `SERVER_NAME`.
+
+### Day-to-day commands (on the server)
+
+```sh
+systemctl status syswatch            # is it running?
+journalctl -u syswatch -f            # follow its output (Ctrl+C to stop)
+sudo systemctl restart syswatch      # after changing /etc/syswatch/syswatch.env
+sudo systemctl stop syswatch         # stop it for now
+```
+
+### Updating to a new version
+
+Build again (step 2), then for each server:
+
+```sh
+scp target/x86_64-unknown-linux-musl/release/syswatch user@server1:/tmp/
+ssh user@server1 'sudo install -m 755 /tmp/syswatch /usr/local/bin/syswatch && sudo systemctl restart syswatch'
+```
+
+The settings file stays as it is. To keep track of versions, raise `version` in `Cargo.toml` and tag it, for example `git tag v0.2.0`.
+
+### Removing it from a server
+
+```sh
+sudo systemctl disable --now syswatch
+sudo rm /etc/systemd/system/syswatch.service /usr/local/bin/syswatch
+sudo rm -r /etc/syswatch
+sudo systemctl daemon-reload
+```
+
+### ARM servers
+
+For `aarch64` servers, build with [`cross`](https://github.com/cross-rs/cross), which needs Docker or Podman:
+
+```sh
+cargo install cross
+cross build --release --target aarch64-unknown-linux-musl
+# output: target/aarch64-unknown-linux-musl/release/syswatch
+```
+
+Then continue with step 3, using that file.
+
+### Smaller binary (optional)
+
+Add this to `Cargo.toml` to shrink the binary:
+
+```toml
+[profile.release]
+strip = true
+lto = true
+```
 
 ### Windows
 
