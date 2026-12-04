@@ -1,8 +1,8 @@
 //! syswatch: posts a short daily report (max RAM, disk space) to Discord, Slack and/or
 //! Microsoft Teams, and alerts right away when a disk gets low.
 //!
-//! Config via environment variables (set at least one webhook; each can hold several
-//! comma-separated URLs):
+//! Config via environment variables, or a `.env` file in the folder it's started in
+//! (set at least one webhook; each can hold several comma-separated URLs):
 //!   DISCORD_WEBHOOK_URL  Discord channel webhook
 //!   SLACK_WEBHOOK_URL    Slack incoming webhook
 //!   TEAMS_WEBHOOK_URL    Teams Workflows webhook ("When a Teams webhook request is received")
@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 use std::{collections::HashSet, env, ffi::OsStr, thread, time::Duration};
 use sysinfo::{Disk, Disks, System};
 use ureq::Agent;
+
+/// Optional settings file, read from the folder syswatch is started in.
+const ENV_FILE: &str = ".env";
 
 /// How long one webhook post may take before it's given up on.
 const POST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -202,7 +205,22 @@ fn send_all(agent: &Agent, targets: &[Target], make: impl Fn(Kind) -> Value) {
 
 // ---------- main loop ----------
 
+/// Loads settings from a `.env` file in the current folder, if there is one. Variables
+/// already set in the environment (e.g. by systemd) win over the file.
+fn load_env_file() {
+    match dotenvy::from_path(ENV_FILE) {
+        Ok(()) => println!("loaded settings from {ENV_FILE}"),
+        Err(e) if e.not_found() => {}
+        // Don't print the offending line: it may contain a webhook URL, which is a secret.
+        Err(dotenvy::Error::LineParse(..)) =>
+            eprintln!("warning: could not read {ENV_FILE}: a line isn't KEY=value (check for an unclosed quote)"),
+        Err(e) => eprintln!("warning: could not read {ENV_FILE}: {e}"),
+    }
+}
+
 fn main() {
+    // Must run first, before anything reads settings or starts threads.
+    load_env_file();
     let targets = load_targets();
     if targets.is_empty() {
         eprintln!("set at least one of DISCORD_WEBHOOK_URL, SLACK_WEBHOOK_URL, TEAMS_WEBHOOK_URL");

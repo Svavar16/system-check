@@ -21,8 +21,20 @@ The hostname is left out when it's the same as `SERVER_NAME`.
 
 ## 2. Build and run
 
+The easiest way is a `.env` file. Copy the example and put your webhook URL in it:
+
 ```sh
+cp .env.example .env
+# edit .env and set DISCORD_WEBHOOK_URL=...
 cargo build --release
+./target/release/syswatch
+```
+
+syswatch reads `.env` from the folder you start it in and prints `loaded settings from .env`. Git ignores `.env`, so your webhook URLs aren't committed.
+
+You can also set the settings as environment variables instead. If a setting is in both places, the environment variable wins:
+
+```sh
 DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/..." ./target/release/syswatch
 ```
 
@@ -41,7 +53,7 @@ On Windows (PowerShell):
 $env:DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/..."; $env:SERVER_NAME="web-1"; .\target\release\syswatch.exe
 ```
 
-## Settings (environment variables)
+## Settings (`.env` or environment variables)
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -159,7 +171,7 @@ To keep track of releases, raise `version` in `Cargo.toml` and tag it, for examp
 
 ### Windows
 
-Build with `cargo build --release` and copy `syswatch.exe` to the server. To start it at boot, use Task Scheduler: create a task with the trigger **At startup**, the action **Start a program** pointing to `syswatch.exe`. Set the webhook variables as system environment variables (**System Properties → Environment Variables**).
+Build with `cargo build --release` and copy `syswatch.exe` to the server. To start it at boot, use Task Scheduler: create a task with the trigger **At startup** and the action **Start a program** pointing to `syswatch.exe`. Put a `.env` file in the same folder as `syswatch.exe`, and set **Start in** to that folder so syswatch finds it.
 
 ## Stored data
 
