@@ -14,7 +14,7 @@
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveTime};
 use serde_json::{json, Value};
 use std::{collections::HashSet, env, ffi::OsStr, thread, time::Duration};
-use sysinfo::{Disk, Disks, System};
+use sysinfo::{Disk, Disks, ProcessesToUpdate, System};
 use ureq::Agent;
 
 /// Optional settings file, read from the folder syswatch is started in.
@@ -103,6 +103,32 @@ fn next_report_after(now: DateTime<Local>, at: NaiveTime) -> DateTime<Local> {
     }
 }
 
+/// Average load over 1, 5 and 15 minutes, with the CPU count so the numbers mean something.
+/// Empty when unavailable (Windows has no load average).
+fn load_text() -> String {
+    if cfg!(windows) { return String::new(); }
+    match System::load_average() {
+        Ok(l) => {
+            let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            format!("{:.2}, {:.2}, {:.2} (1, 5, 15 min) on {cpus} CPUs", l.one, l.five, l.fifteen)
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// Swap use and the number of running processes, on one line.
+fn swap_and_processes(sys: &mut System) -> String {
+    sys.refresh_memory();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let swap = if sys.total_swap() == 0 {
+        "Swap: none".to_string()
+    } else {
+        format!("Swap: {:.1} of {:.1} GB ({:.0}%)", gb(sys.used_swap()), gb(sys.total_swap()),
+            pct(sys.used_swap(), sys.total_swap()))
+    };
+    format!("{swap} · Processes: {}", sys.processes().len())
+}
+
 /// A short description of the machine, shown next to its name: the hostname (when
 /// SERVER_NAME differs from it) and the operating system, e.g. "web-01 · Ubuntu 24.04 LTS".
 fn machine_info(server: &str) -> String {
@@ -140,6 +166,8 @@ struct Report {
     server: String,
     info: String,              // hostname / OS, may be empty
     max_ram: String,           // e.g. "9.2 of 15.4 GB (60%)"
+    load: String,              // e.g. "0.52, 0.61, 0.58 (1, 5, 15 min) on 4 CPUs", empty if unavailable
+    swap_procs: String,        // e.g. "Swap: 0.0 of 2.0 GB (0%) · Processes: 124"
     disks: Vec<(String, String)>, // (mount point, "716.6 of 928.9 GB free (77%)")
     more_disks: usize,         // disks left out to keep the message short
 }
@@ -153,6 +181,8 @@ fn report_payload(kind: Kind, r: &Report) -> Value {
     let mut title = format!("📊 {b}{}{b}", r.server);
     if !r.info.is_empty() { title += &format!(" · {}", r.info); }
     let mut lines = vec![title, format!("Max RAM: {}", r.max_ram)];
+    if !r.load.is_empty() { lines.push(format!("Load: {}", r.load)); }
+    lines.push(r.swap_procs.clone());
     lines.extend(r.disks.iter().map(|(m, d)| format!("Disk {c}{m}{c}: {d}")));
     if r.more_disks > 0 { lines.push(format!("… and {} more disks", r.more_disks)); }
 
@@ -284,6 +314,8 @@ fn main() {
                 server: server.clone(),
                 info: info.clone(),
                 max_ram: format!("{:.1} of {:.1} GB ({:.0}%)", gb(max_ram), gb(total), pct(max_ram, total)),
+                load: load_text(),
+                swap_procs: swap_and_processes(&mut sys),
                 disks: watched.iter().take(MAX_DISK_LINES)
                     .map(|d| (d.mount_point().display().to_string(),
                         format!("{:.1} of {:.1} GB free ({:.0}%)", gb(d.available_space()),
