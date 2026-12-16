@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
 # Build syswatch for a server's CPU type, copy it over and (re)start the service.
 #
-# Usage: ./deploy.sh user@host
+# Usage: ./deploy.sh user@host [x86_64|aarch64]
+#
+# The architecture is detected over SSH unless you give it as the second
+# argument, which skips the check.
 #
 # The server must already have /etc/syswatch/syswatch.env (see README, step 4a).
 # This script does not write that file, because it holds the webhook URLs.
 set -euo pipefail
 
-if [ $# -ne 1 ]; then
-    echo "usage: $0 user@host" >&2
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    echo "usage: $0 user@host [x86_64|aarch64]" >&2
     exit 1
 fi
 HOST="$1"
 
 cd "$(dirname "$0")"
 
-# 1. Find the server's architecture and pick the matching build.
-ARCH=$(ssh "$HOST" 'uname -m')
+# 1. Get the server's architecture (given, or detected) and pick the build.
+if [ $# -eq 2 ]; then
+    ARCH="$2"
+else
+    ARCH=$(ssh "$HOST" 'uname -m')
+fi
 case "$ARCH" in
     x86_64)  TARGET=x86_64-unknown-linux-musl ;;
     aarch64) TARGET=aarch64-unknown-linux-musl ;;
-    *) echo "unsupported architecture on $HOST: $ARCH" >&2; exit 1 ;;
+    *) echo "unsupported architecture: $ARCH (use x86_64 or aarch64)" >&2; exit 1 ;;
 esac
 echo "$HOST is $ARCH, building $TARGET"
 
