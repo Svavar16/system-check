@@ -19,6 +19,12 @@ if [ $# -lt 1 ] || [ $# -gt 2 ]; then
 fi
 HOST="$1"
 
+# rustup and cargo live in ~/.cargo/bin. Add it to PATH here, because some shells
+# (and non-login sessions) don't have it.
+if [ -d "$HOME/.cargo/bin" ]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+
 # Extra ssh/scp options. The ${arr[@]+...} form works on old bash even when empty.
 SSH_OPTS=()
 if [ -n "${SSH_KEY:-}" ]; then
