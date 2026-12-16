@@ -189,7 +189,15 @@ sudo systemctl stop syswatch         # stop it for now
 
 ### Updating to a new version
 
-Build again (step 2), then for each server:
+The quickest way is the deploy script. It builds for the server's CPU type, copies the program and service file, and restarts the service:
+
+```sh
+./deploy.sh user@server1
+```
+
+The server must already have its settings file (step 4a). Run the script once for each server.
+
+Or do it by hand: build again (step 2), then for each server:
 
 ```sh
 scp target/x86_64-unknown-linux-musl/release/syswatch user@server1:/tmp/

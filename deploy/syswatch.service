@@ -1,0 +1,15 @@
+[Unit]
+Description=syswatch system report
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/syswatch
+EnvironmentFile=/etc/syswatch/syswatch.env
+# Runs as a throwaway user with no special rights; syswatch needs none.
+DynamicUser=yes
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
