@@ -1,5 +1,6 @@
-//! syswatch: posts a short daily report (max RAM, disk space) to Discord, Slack and/or
-//! Microsoft Teams, and alerts right away when a disk gets low.
+//! syswatch: posts a short daily report and alerts to Discord, Slack and/or Microsoft Teams.
+//! Alerts go out right away for low disk space, high CPU, memory or temperature, failed
+//! services, new logins and expiring certificates. The report covers the rest.
 //!
 //! Config via environment variables, or a `.env` file in the folder it's started in
 //! (set at least one webhook; each can hold several comma-separated URLs):
@@ -8,13 +9,21 @@
 //!   TEAMS_WEBHOOK_URL    Teams Workflows webhook ("When a Teams webhook request is received")
 //!   SERVER_NAME          label shown in messages (default: the machine's hostname)
 //!   REPORT_AT            local time of the daily report, HH:MM (default 22:00)
-//!   SAMPLE_EVERY_SECS    how often to sample RAM for the max (default 5)
+//!   SAMPLE_EVERY_SECS    how often the system is checked (default 5)
 //!   DISK_ALERT_PCT       alert when any disk drops below this % free (default 10)
+//!   CPU_ALERT_PCT        alert when CPU use stays above this % (default 90)
+//!   MEM_ALERT_PCT        alert when RAM use stays above this % (default 90)
+//!   TEMP_ALERT_C         alert when a sensor stays above this °C (default 85)
+//!   ALERT_AFTER_SECS     how long CPU, RAM or temperature must stay high (default 300)
+//!   CERT_HOSTS           TLS certificates to check, "host" or "host:port", comma-separated
+//!   CERT_WARN_DAYS       warn in the report when a certificate expires within this many days (default 21)
+
+mod checks;
 
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveTime};
 use serde_json::{json, Value};
-use std::{collections::HashSet, env, ffi::OsStr, thread, time::Duration};
-use sysinfo::{Disk, Disks, ProcessesToUpdate, System};
+use std::{collections::{HashMap, HashSet}, env, ffi::OsStr, thread, time::{Duration, Instant}};
+use sysinfo::{Components, Disk, Disks, ProcessesToUpdate, System};
 use ureq::Agent;
 
 /// Optional settings file, read from the folder syswatch is started in.
@@ -22,6 +31,9 @@ const ENV_FILE: &str = ".env";
 
 /// How long one webhook post may take before it's given up on.
 const POST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Services, logins and similar are checked this often (the RAM and disk checks run every loop).
+const SLOW_CHECK_EVERY: Duration = Duration::from_secs(60);
 
 /// At most this many disks are listed in a report, so it stays short.
 const MAX_DISK_LINES: usize = 15;
@@ -103,6 +115,17 @@ fn next_report_after(now: DateTime<Local>, at: NaiveTime) -> DateTime<Local> {
     }
 }
 
+/// A short description of the machine, shown next to its name: the hostname (when
+/// SERVER_NAME differs from it) and the operating system, e.g. "web-01 · Ubuntu 24.04 LTS".
+fn machine_info(server: &str) -> String {
+    let mut parts = Vec::new();
+    if let Ok(host) = System::host_name() {
+        if host != server { parts.push(host); }
+    }
+    if let Ok(os) = System::long_os_version() { parts.push(os); }
+    parts.join(" · ")
+}
+
 /// Average load over 1, 5 and 15 minutes, with the CPU count so the numbers mean something.
 /// Empty when unavailable (Windows has no load average).
 fn load_text() -> String {
@@ -129,15 +152,17 @@ fn swap_and_processes(sys: &mut System) -> String {
     format!("{swap} · Processes: {}", sys.processes().len())
 }
 
-/// A short description of the machine, shown next to its name: the hostname (when
-/// SERVER_NAME differs from it) and the operating system, e.g. "web-01 · Ubuntu 24.04 LTS".
-fn machine_info(server: &str) -> String {
-    let mut parts = Vec::new();
-    if let Ok(host) = System::host_name() {
-        if host != server { parts.push(host); }
-    }
-    if let Ok(os) = System::long_os_version() { parts.push(os); }
-    parts.join(" · ")
+/// "3 d 4 h" or "4 h 12 min".
+fn uptime_text(secs: u64) -> String {
+    let (d, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
+    if d > 0 { format!("{d} d {h} h") } else { format!("{h} h {m} min") }
+}
+
+/// The hottest sensor that reports a temperature, as (label, °C).
+fn hottest_sensor(components: &Option<Components>) -> Option<(String, f32)> {
+    components.as_ref()?.iter()
+        .filter_map(|c| c.temperature().map(|t| (c.label().to_string(), t)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 // ---------- messages, formatted per platform ----------
@@ -161,49 +186,26 @@ fn load_targets() -> Vec<Target> {
     targets
 }
 
-/// The daily report, independent of where it's sent.
-struct Report {
-    server: String,
-    info: String,              // hostname / OS, may be empty
-    max_ram: String,           // e.g. "9.2 of 15.4 GB (60%)"
-    load: String,              // e.g. "0.52, 0.61, 0.58 (1, 5, 15 min) on 4 CPUs", empty if unavailable
-    swap_procs: String,        // e.g. "Swap: 0.0 of 2.0 GB (0%) · Processes: 124"
-    disks: Vec<(String, String)>, // (mount point, "716.6 of 928.9 GB free (77%)")
-    more_disks: usize,         // disks left out to keep the message short
-}
-
-/// A low-disk alert, independent of where it's sent.
-struct Alert { server: String, mount: String, free_gb: f64, free_pct: f64 }
-
-fn report_payload(kind: Kind, r: &Report) -> Value {
-    // Bold and code markers per platform; Teams cards don't render inline code.
-    let (b, c) = match kind { Kind::Discord => ("**", "`"), Kind::Slack => ("*", "`"), Kind::Teams => ("**", "") };
-    let mut title = format!("📊 {b}{}{b}", r.server);
-    if !r.info.is_empty() { title += &format!(" · {}", r.info); }
-    let mut lines = vec![title, format!("Max RAM: {}", r.max_ram)];
-    if !r.load.is_empty() { lines.push(format!("Load: {}", r.load)); }
-    lines.push(r.swap_procs.clone());
-    lines.extend(r.disks.iter().map(|(m, d)| format!("Disk {c}{m}{c}: {d}")));
-    if r.more_disks > 0 { lines.push(format!("… and {} more disks", r.more_disks)); }
-
+/// Text is written with Discord markdown (**bold**, `code`). This converts it for the others.
+fn for_kind(kind: Kind, s: &str) -> String {
     match kind {
-        Kind::Discord => json!({ "content": clip(lines.join("\n"), DISCORD_CONTENT_MAX) }),
-        Kind::Slack => json!({ "text": clip(lines.join("\n"), SLACK_TEXT_MAX) }),
-        Kind::Teams => teams_card(lines.iter()
-            .map(|l| json!({ "type": "TextBlock", "text": l, "wrap": true, "spacing": "None" }))
-            .collect()),
+        Kind::Discord => s.to_string(),
+        Kind::Slack => s.replace("**", "*"),
+        Kind::Teams => s.replace('`', ""), // Teams cards don't render inline code
     }
 }
 
-fn alert_payload(kind: Kind, a: &Alert) -> Value {
-    let detail = format!("{:.1} GB free ({:.1}%)", a.free_gb, a.free_pct);
+/// One message made of `lines`, in the format each platform expects.
+fn message_payload(kind: Kind, lines: &[String], attention: bool) -> Value {
+    let lines: Vec<String> = lines.iter().map(|l| for_kind(kind, l)).collect();
     match kind {
-        Kind::Discord => json!({ "content":
-            format!("⚠️ **Low disk space** on {} `{}`: {detail}", a.server, a.mount) }),
-        Kind::Slack => json!({ "text":
-            format!("⚠️ *Low disk space* on {} `{}`: {detail}", a.server, a.mount) }),
-        Kind::Teams => teams_card(vec![json!({ "type": "TextBlock", "wrap": true, "color": "Attention",
-            "text": format!("⚠️ **Low disk space** on {} {}: {detail}", a.server, a.mount) })]),
+        Kind::Discord => json!({ "content": clip(lines.join("\n"), DISCORD_CONTENT_MAX) }),
+        Kind::Slack => json!({ "text": clip(lines.join("\n"), SLACK_TEXT_MAX) }),
+        Kind::Teams => teams_card(lines.iter().map(|l| {
+            let mut block = json!({ "type": "TextBlock", "text": l, "wrap": true, "spacing": "None" });
+            if attention { block["color"] = json!("Attention"); }
+            block
+        }).collect()),
     }
 }
 
@@ -234,6 +236,85 @@ fn send_all(agent: &Agent, targets: &[Target], make: impl Fn(Kind) -> Value) {
     }
 }
 
+fn send_message(agent: &Agent, targets: &[Target], lines: &[String], attention: bool) {
+    send_all(agent, targets, |k| message_payload(k, lines, attention));
+}
+
+// ---------- alerts that fire once per problem ----------
+
+/// Tracks a value that can be "high". Alerts once it has been high for long enough,
+/// then reports once when it drops back to normal.
+#[derive(Default)]
+struct Sustained { high_since: Option<Instant>, alerted: bool }
+
+#[derive(PartialEq)]
+enum Transition { Alert, Recovered, Nothing }
+
+impl Sustained {
+    fn update(&mut self, high: bool, now: Instant, after: Duration) -> Transition {
+        if !high {
+            self.high_since = None;
+            return if std::mem::take(&mut self.alerted) { Transition::Recovered } else { Transition::Nothing };
+        }
+        let since = *self.high_since.get_or_insert(now);
+        if !self.alerted && now.duration_since(since) >= after {
+            self.alerted = true;
+            return Transition::Alert;
+        }
+        Transition::Nothing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sustained_alerts_once_after_the_delay_then_recovers() {
+        let mut s = Sustained::default();
+        let t0 = Instant::now();
+        let after = Duration::from_secs(300);
+        assert!(s.update(true, t0, after) == Transition::Nothing);
+        assert!(s.update(true, t0 + Duration::from_secs(299), after) == Transition::Nothing);
+        assert!(s.update(true, t0 + Duration::from_secs(300), after) == Transition::Alert);
+        assert!(s.update(true, t0 + Duration::from_secs(400), after) == Transition::Nothing);
+        assert!(s.update(false, t0 + Duration::from_secs(500), after) == Transition::Recovered);
+        assert!(s.update(false, t0 + Duration::from_secs(600), after) == Transition::Nothing);
+    }
+
+    #[test]
+    fn a_short_spike_does_not_alert() {
+        let mut s = Sustained::default();
+        let t0 = Instant::now();
+        let after = Duration::from_secs(300);
+        assert!(s.update(true, t0, after) == Transition::Nothing);
+        assert!(s.update(false, t0 + Duration::from_secs(100), after) == Transition::Nothing);
+        assert!(s.update(true, t0 + Duration::from_secs(200), after) == Transition::Nothing);
+    }
+
+    #[test]
+    fn zero_delay_alerts_immediately() {
+        let mut s = Sustained::default();
+        assert!(s.update(true, Instant::now(), Duration::ZERO) == Transition::Alert);
+    }
+
+    #[test]
+    fn uptime_is_readable() {
+        assert_eq!(uptime_text(3 * 86400 + 4 * 3600 + 5 * 60), "3 d 4 h");
+        assert_eq!(uptime_text(4 * 3600 + 12 * 60), "4 h 12 min");
+    }
+}
+
+/// Sends the alert or the recovery message, if there is one to send.
+fn notify(t: Transition, agent: &Agent, targets: &[Target],
+          alert: impl FnOnce() -> String, recovered: impl FnOnce() -> String) {
+    match t {
+        Transition::Alert => send_message(agent, targets, &[alert()], true),
+        Transition::Recovered => send_message(agent, targets, &[recovered()], false),
+        Transition::Nothing => {}
+    }
+}
+
 // ---------- main loop ----------
 
 /// Loads settings from a `.env` file in the current folder, if there is one. Variables
@@ -260,6 +341,7 @@ fn main() {
     let server = env::var("SERVER_NAME").ok().filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| System::host_name().unwrap_or_else(|_| "unknown".into()));
     let info = machine_info(&server);
+    let title = if info.is_empty() { format!("📊 **{server}**") } else { format!("📊 **{server}** · {info}") };
     let default_at = NaiveTime::from_hms_opt(22, 0, 0).unwrap();
     let report_at = match env::var("REPORT_AT") {
         Ok(v) if !v.trim().is_empty() => NaiveTime::parse_from_str(v.trim(), "%H:%M").unwrap_or_else(|_| {
@@ -269,7 +351,14 @@ fn main() {
         _ => default_at,
     };
     let sample_every = Duration::from_secs(env_u64_min("SAMPLE_EVERY_SECS", 5, 1));
-    let alert_pct = env_u64("DISK_ALERT_PCT", 10) as f64;
+    let disk_alert = env_u64("DISK_ALERT_PCT", 10) as f64;
+    let cpu_alert = env_u64("CPU_ALERT_PCT", 90) as f32;
+    let mem_alert = env_u64("MEM_ALERT_PCT", 90) as f64;
+    let temp_alert = env_u64("TEMP_ALERT_C", 85) as f32;
+    let sustain = Duration::from_secs(env_u64("ALERT_AFTER_SECS", 300));
+    let cert_hosts: Vec<String> = env::var("CERT_HOSTS").unwrap_or_default().split(',')
+        .map(str::trim).filter(|h| !h.is_empty()).map(str::to_string).collect();
+    let cert_warn_days = env_u64("CERT_WARN_DAYS", 21) as i64;
 
     let agent: Agent = Agent::config_builder()
         .timeout_global(Some(POST_TIMEOUT))
@@ -278,9 +367,19 @@ fn main() {
 
     let mut sys = System::new().expect("failed to read system info");
     let mut disks = Disks::new_with_refreshed_list().expect("failed to read disks");
+    let mut components = Components::new_with_refreshed_list().ok();
 
     let mut max_ram: u64 = 0; // highest RAM use since the last report
-    let mut alerted_disks: Vec<String> = Vec::new();
+    let mut disk_state: HashMap<String, Sustained> = HashMap::new();
+    let mut cpu_state = Sustained::default();
+    let mut mem_state = Sustained::default();
+    let mut temp_state = Sustained::default();
+
+    // Services that are already failing and users already logged in at startup are
+    // remembered, not alerted on. The daily report still lists the failed services.
+    let mut failed_seen: HashSet<String> = checks::failed_services().unwrap_or_default().into_iter().collect();
+    let mut logins_seen: HashSet<String> = checks::logins().into_iter().map(|l| l.key).collect();
+    let mut last_slow_check = Instant::now();
 
     // One report goes out at startup so you can see it works, then daily at REPORT_AT.
     let mut next_report = Local::now();
@@ -288,42 +387,118 @@ fn main() {
         targets.len(), report_at.format("%H:%M"));
 
     loop {
+        let now = Instant::now();
+
+        // Checked every loop: RAM, CPU, temperature and disks.
         sys.refresh_memory();
+        sys.refresh_cpu_usage();
         max_ram = max_ram.max(sys.used_memory());
 
-        // Low-disk alerts (once per disk until it recovers).
+        let cpu = sys.global_cpu_usage();
+        let t = cpu_state.update(cpu > cpu_alert, now, sustain);
+        notify(t, &agent, &targets,
+            || format!("⚠️ **High CPU** on {server}: {cpu:.0}%"),
+            || format!("✅ **CPU back to normal** on {server}: {cpu:.0}%"));
+
+        let mem = pct(sys.used_memory(), sys.total_memory());
+        let t = mem_state.update(mem > mem_alert, now, sustain);
+        notify(t, &agent, &targets,
+            || format!("⚠️ **High memory use** on {server}: {mem:.0}%"),
+            || format!("✅ **Memory back to normal** on {server}: {mem:.0}%"));
+
+        if let Some(c) = components.as_mut() { c.refresh(false); }
+        let hot = hottest_sensor(&components);
+        let t = temp_state.update(hot.as_ref().is_some_and(|(_, c)| *c > temp_alert), now, sustain);
+        let hot_text = hot.map(|(label, c)| format!("{label} at {c:.0} °C")).unwrap_or_default();
+        notify(t, &agent, &targets,
+            || format!("⚠️ **High temperature** on {server}: {hot_text}"),
+            || format!("✅ **Temperature back to normal** on {server}: {hot_text}"));
+
+        // Low-disk alerts, once per disk until it recovers.
         disks.refresh(true);
         let watched = watched_disks(&disks);
         for d in &watched {
             let mount = d.mount_point().display().to_string();
             let free_pct = pct(d.available_space(), d.total_space());
-            let already = alerted_disks.contains(&mount);
-            if free_pct < alert_pct && !already {
-                let alert = Alert { server: server.clone(), mount: mount.clone(),
-                    free_gb: gb(d.available_space()), free_pct };
-                send_all(&agent, &targets, |k| alert_payload(k, &alert));
-                alerted_disks.push(mount);
-            } else if free_pct >= alert_pct && already {
-                alerted_disks.retain(|n| n != &mount);
-            }
+            let state = disk_state.entry(mount.clone()).or_default();
+            let t = state.update(free_pct < disk_alert, now, Duration::ZERO);
+            notify(t, &agent, &targets,
+                || format!("⚠️ **Low disk space** on {server} `{mount}`: {:.1} GB free ({free_pct:.1}%)", gb(d.available_space())),
+                || format!("✅ **Disk space back to normal** on {server} `{mount}`: {free_pct:.1}% free"));
         }
 
+        // Checked once a minute: failed services and new logins.
+        if now.duration_since(last_slow_check) >= SLOW_CHECK_EVERY {
+            last_slow_check = now;
+
+            if let Some(failing) = checks::failed_services() {
+                let failing: HashSet<String> = failing.into_iter().collect();
+                let new: Vec<String> = failing.difference(&failed_seen).cloned().collect();
+                for unit in new {
+                    send_message(&agent, &targets, &[format!("⚠️ **Service failed** on {server}: `{unit}`")], true);
+                }
+                failed_seen = failing;
+            }
+
+            let current = checks::logins();
+            for login in current.iter().filter(|l| !logins_seen.contains(&l.key)) {
+                let from = if login.from.is_empty() { String::new() } else { format!(" from {}", login.from) };
+                send_message(&agent, &targets,
+                    &[format!("🔐 **Login** on {server}: {} on `{}`{from}", login.user, login.tty)], false);
+            }
+            logins_seen = current.into_iter().map(|l| l.key).collect();
+        }
+
+        // Daily report.
         if Local::now() >= next_report {
             let total = sys.total_memory();
-            let report = Report {
-                server: server.clone(),
-                info: info.clone(),
-                max_ram: format!("{:.1} of {:.1} GB ({:.0}%)", gb(max_ram), gb(total), pct(max_ram, total)),
-                load: load_text(),
-                swap_procs: swap_and_processes(&mut sys),
-                disks: watched.iter().take(MAX_DISK_LINES)
-                    .map(|d| (d.mount_point().display().to_string(),
-                        format!("{:.1} of {:.1} GB free ({:.0}%)", gb(d.available_space()),
-                            gb(d.total_space()), pct(d.available_space(), d.total_space()))))
-                    .collect(),
-                more_disks: watched.len().saturating_sub(MAX_DISK_LINES),
-            };
-            send_all(&agent, &targets, |k| report_payload(k, &report));
+            let mut lines = vec![
+                title.clone(),
+                format!("Max RAM: {:.1} of {:.1} GB ({:.0}%)", gb(max_ram), gb(total), pct(max_ram, total)),
+            ];
+            let load = load_text();
+            if !load.is_empty() { lines.push(format!("Load: {load}")); }
+            lines.push(swap_and_processes(&mut sys));
+            if let Ok(secs) = System::uptime() {
+                lines.push(format!("Uptime: {}", uptime_text(secs)));
+            }
+
+            match checks::reboot_needed() {
+                Some(true) => lines.push("Reboot needed: **yes**".into()),
+                Some(false) => lines.push("Reboot needed: no".into()),
+                None => {}
+            }
+            if let Some(n) = checks::security_updates() {
+                lines.push(if n > 0 { format!("Security updates waiting: **{n}**") }
+                           else { "Security updates waiting: none".into() });
+            }
+            if let Some(failing) = checks::failed_services() {
+                lines.push(if failing.is_empty() { "Failed services: none".into() }
+                           else { format!("Failed services: **{}**", failing.join(", ")) });
+            }
+            if let Some(n) = checks::failed_ssh_logins_24h() {
+                lines.push(format!("Failed SSH passwords (24 h): {n}"));
+            }
+            for host in &cert_hosts {
+                lines.push(match checks::cert_days_left(host) {
+                    Some(d) if d < 0 => format!("⚠️ **Certificate {host} has expired**"),
+                    Some(d) if d < cert_warn_days => format!("⚠️ **Certificate {host}** expires in {d} days"),
+                    Some(d) => format!("Certificate {host} expires in {d} days"),
+                    None => format!("Certificate {host}: could not check"),
+                });
+            }
+            if let Some((label, c)) = hottest_sensor(&components) {
+                lines.push(format!("Hottest sensor: {label} at {c:.0} °C"));
+            }
+
+            lines.extend(watched.iter().take(MAX_DISK_LINES).map(|d| format!("Disk `{}`: {:.1} of {:.1} GB free ({:.0}%)",
+                d.mount_point().display(), gb(d.available_space()), gb(d.total_space()),
+                pct(d.available_space(), d.total_space()))));
+            if watched.len() > MAX_DISK_LINES {
+                lines.push(format!("… and {} more disks", watched.len() - MAX_DISK_LINES));
+            }
+
+            send_message(&agent, &targets, &lines, false);
             max_ram = 0;
             next_report = next_report_after(Local::now(), report_at);
         }

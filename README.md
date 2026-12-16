@@ -1,17 +1,41 @@
 # syswatch
 
-Posts a short daily report to Discord, Slack and/or Microsoft Teams, and alerts right away when a disk gets low. One report also goes out at startup so you can check it's working.
+Posts a short daily report to Discord, Slack and/or Microsoft Teams, and alerts right away when something needs attention. One report also goes out at startup so you can check it's working.
 
-Each report is a few lines: the server's name, hostname and operating system, the highest RAM use since the last report, and the free space on each disk:
+Each report is a few lines: the server's name, hostname and operating system, then the health of the machine and the free space on each disk:
 
 ```
 📊 web-1 · fedora · Linux (Fedora Linux 44)
 Max RAM: 12.7 of 15.4 GB (82%)
-Disk /: 716.6 of 928.9 GB free (77%)
-Disk /boot: 1.0 of 1.9 GB free (51%)
+Load: 0.04, 0.12, 0.09 (1, 5, 15 min) on 4 CPUs
+Swap: 0.0 of 2.0 GB (0%) · Processes: 124
+Uptime: 12 d 5 h
+Reboot needed: no
+Security updates waiting: none
+Failed services: none
+Failed SSH passwords (24 h): 0
+Certificate example.com expires in 42 days
+Hottest sensor: nvme Sensor 2 at 50 °C
+Disk `/`: 716.6 of 928.9 GB free (77%)
+Disk `/boot`: 1.0 of 1.9 GB free (51%)
 ```
 
-The hostname is left out when it's the same as `SERVER_NAME`.
+The hostname is left out when it's the same as `SERVER_NAME`. A line is left out when syswatch can't get that information on the server.
+
+### What it alerts on right away
+
+| Alert | When |
+|---|---|
+| Low disk space | A disk drops below `DISK_ALERT_PCT` free |
+| High CPU | CPU use stays above `CPU_ALERT_PCT` for `ALERT_AFTER_SECS` |
+| High memory | RAM use stays above `MEM_ALERT_PCT` for `ALERT_AFTER_SECS` |
+| High temperature | A sensor stays above `TEMP_ALERT_C` for `ALERT_AFTER_SECS` |
+| Service failed | A systemd service fails (checked once a minute) |
+| Login | Someone logs in (checked once a minute) |
+
+Each alert is sent once. CPU, memory, temperature and disks also send a "back to normal" message when the value recovers. Nothing is sent for services or logins after they happen, because they are one-off events.
+
+Certificates, reboot status, security updates and failed SSH logins are checked in the daily report only, not as alerts.
 
 ## 1. Get a webhook URL
 
@@ -64,6 +88,14 @@ $env:DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/..."; $env:SERVER_NAM
 | `REPORT_AT` | 22:00 | Local time of the daily report (24-hour HH:MM) |
 | `SAMPLE_EVERY_SECS` | 5 | How often RAM use is checked for the max |
 | `DISK_ALERT_PCT` | 10 | Alert when a disk falls below this % free |
+| `CPU_ALERT_PCT` | 90 | Alert when CPU use stays above this % |
+| `MEM_ALERT_PCT` | 90 | Alert when RAM use stays above this % |
+| `TEMP_ALERT_C` | 85 | Alert when a sensor stays above this °C |
+| `ALERT_AFTER_SECS` | 300 | How long CPU, RAM or temperature must stay high before alerting |
+| `CERT_HOSTS` | – | TLS certificates to check, `host` or `host:port`, comma-separated |
+| `CERT_WARN_DAYS` | 21 | Mark a certificate in the report when it expires within this many days |
+
+Certificate checks need `openssl` and GNU `date` on the server. Without `CERT_HOSTS`, no certificates are checked.
 
 Set at least one webhook. Each webhook variable can hold several URLs separated by commas, for example two Discord channels.
 
@@ -146,6 +178,8 @@ ExecStart=/usr/local/bin/syswatch
 EnvironmentFile=/etc/syswatch/syswatch.env
 # Runs as a throwaway user with no special rights; syswatch needs none.
 DynamicUser=yes
+# Lets syswatch read the journal for failed SSH logins.
+SupplementaryGroups=systemd-journal
 Restart=on-failure
 RestartSec=10
 

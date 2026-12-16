@@ -8,6 +8,8 @@ ExecStart=/usr/local/bin/syswatch
 EnvironmentFile=/etc/syswatch/syswatch.env
 # Runs as a throwaway user with no special rights; syswatch needs none.
 DynamicUser=yes
+# Lets syswatch read the journal for failed SSH logins.
+SupplementaryGroups=systemd-journal
 Restart=on-failure
 RestartSec=10
 
