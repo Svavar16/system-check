@@ -195,17 +195,103 @@ fn for_kind(kind: Kind, s: &str) -> String {
     }
 }
 
-/// One message made of `lines`, in the format each platform expects.
-fn message_payload(kind: Kind, lines: &[String], attention: bool) -> Value {
-    let lines: Vec<String> = lines.iter().map(|l| for_kind(kind, l)).collect();
-    match kind {
-        Kind::Discord => json!({ "content": clip(lines.join("\n"), DISCORD_CONTENT_MAX) }),
-        Kind::Slack => json!({ "text": clip(lines.join("\n"), SLACK_TEXT_MAX) }),
-        Kind::Teams => teams_card(lines.iter().map(|l| {
-            let mut block = json!({ "type": "TextBlock", "text": l, "wrap": true, "spacing": "None" });
-            if attention { block["color"] = json!("Attention"); }
-            block
-        }).collect()),
+/// Removes the markdown from a title, or a value shown as plain text.
+fn plain(s: &str) -> String {
+    s.replace("**", "").replace('`', "")
+}
+
+/// How a message looks: green when all is well, yellow for warnings, red for alerts.
+#[derive(Clone, Copy, PartialEq)]
+enum Status { Good, Warn, Bad }
+
+impl Status {
+    fn discord(self) -> u32 {
+        match self { Status::Good => 0x2ECC71, Status::Warn => 0xF1C40F, Status::Bad => 0xE74C3C }
+    }
+    fn slack(self) -> &'static str {
+        match self { Status::Good => "#2ECC71", Status::Warn => "#F1C40F", Status::Bad => "#E74C3C" }
+    }
+    fn teams(self) -> &'static str {
+        match self { Status::Good => "Good", Status::Warn => "Warning", Status::Bad => "Attention" }
+    }
+}
+
+/// A message with a title, "name: value" facts and plain notes for everything else.
+/// Each platform shows it in its own way: Discord and Slack as a coloured box with fields,
+/// Teams as a card with a fact table.
+struct Card { title: String, facts: Vec<(String, String)>, notes: Vec<String>, status: Status }
+
+impl Card {
+    fn new(title: &str, lines: &[String], status: Status) -> Card {
+        let mut facts = Vec::new();
+        let mut notes = Vec::new();
+        for line in lines {
+            match line.split_once(": ") {
+                Some((k, v)) if !line.starts_with('⚠') && k.chars().count() <= 60 =>
+                    facts.push((k.to_string(), v.to_string())),
+                _ => notes.push(line.clone()),
+            }
+        }
+        Card { title: title.to_string(), facts, notes, status }
+    }
+
+    fn payload(&self, kind: Kind) -> Value {
+        let title = plain(&self.title);
+        match kind {
+            Kind::Discord => {
+                let fields: Vec<Value> = self.facts.iter().take(25).map(|(k, v)| json!({
+                    "name": clip(plain(k), 256),
+                    "value": clip(if v.is_empty() { "–".to_string() } else { v.clone() }, 1024),
+                    "inline": true,
+                })).collect();
+                let mut body = json!({ "content": clip(title, DISCORD_CONTENT_MAX) });
+                if !fields.is_empty() || !self.notes.is_empty() {
+                    let mut embed = json!({ "color": self.status.discord(), "fields": fields });
+                    if !self.notes.is_empty() {
+                        embed["description"] = json!(clip(self.notes.join("\n"), 4096));
+                    }
+                    body["embeds"] = json!([embed]);
+                }
+                body
+            }
+            Kind::Slack => {
+                let mut blocks = vec![json!({ "type": "header",
+                    "text": { "type": "plain_text", "text": clip(title.clone(), 150), "emoji": true } })];
+                for chunk in self.facts.chunks(10) {
+                    let fields: Vec<Value> = chunk.iter().map(|(k, v)| json!({
+                        "type": "mrkdwn",
+                        "text": clip(format!("*{}*\n{}", plain(k), for_kind(kind, v)), 2000),
+                    })).collect();
+                    blocks.push(json!({ "type": "section", "fields": fields }));
+                }
+                if !self.notes.is_empty() {
+                    blocks.push(json!({ "type": "section", "text": {
+                        "type": "mrkdwn",
+                        "text": clip(for_kind(kind, &self.notes.join("\n")), SLACK_TEXT_MAX),
+                    } }));
+                }
+                json!({
+                    "text": title,
+                    "attachments": [{ "color": self.status.slack(), "blocks": blocks }],
+                })
+            }
+            Kind::Teams => {
+                let mut body = vec![json!({
+                    "type": "TextBlock", "text": title, "wrap": true,
+                    "weight": "Bolder", "size": "Medium", "color": self.status.teams(),
+                })];
+                if !self.facts.is_empty() {
+                    let facts: Vec<Value> = self.facts.iter()
+                        .map(|(k, v)| json!({ "title": plain(k), "value": plain(v) }))
+                        .collect();
+                    body.push(json!({ "type": "FactSet", "facts": facts }));
+                }
+                body.extend(self.notes.iter().map(|n| json!({
+                    "type": "TextBlock", "text": for_kind(kind, n), "wrap": true, "spacing": "Small",
+                })));
+                teams_card(body)
+            }
+        }
     }
 }
 
@@ -236,8 +322,9 @@ fn send_all(agent: &Agent, targets: &[Target], make: impl Fn(Kind) -> Value) {
     }
 }
 
-fn send_message(agent: &Agent, targets: &[Target], lines: &[String], attention: bool) {
-    send_all(agent, targets, |k| message_payload(k, lines, attention));
+fn send_card(agent: &Agent, targets: &[Target], title: &str, lines: &[String], status: Status) {
+    let card = Card::new(title, lines, status);
+    send_all(agent, targets, |k| card.payload(k));
 }
 
 // ---------- alerts that fire once per problem ----------
@@ -299,6 +386,19 @@ mod tests {
     }
 
     #[test]
+    fn card_splits_facts_and_notes() {
+        let lines = vec![
+            "Max RAM: 1.0 of 2.0 GB (50%)".to_string(),
+            "⚠️ **Certificate x** expires in 3 days".to_string(),
+            "… and 2 more disks".to_string(),
+        ];
+        let card = Card::new("📊 **test**", &lines, Status::Warn);
+        assert_eq!(card.facts, vec![("Max RAM".to_string(), "1.0 of 2.0 GB (50%)".to_string())]);
+        assert_eq!(card.notes.len(), 2);
+        assert_eq!(plain(&card.title), "📊 test");
+    }
+
+    #[test]
     fn uptime_is_readable() {
         assert_eq!(uptime_text(3 * 86400 + 4 * 3600 + 5 * 60), "3 d 4 h");
         assert_eq!(uptime_text(4 * 3600 + 12 * 60), "4 h 12 min");
@@ -309,8 +409,8 @@ mod tests {
 fn notify(t: Transition, agent: &Agent, targets: &[Target],
           alert: impl FnOnce() -> String, recovered: impl FnOnce() -> String) {
     match t {
-        Transition::Alert => send_message(agent, targets, &[alert()], true),
-        Transition::Recovered => send_message(agent, targets, &[recovered()], false),
+        Transition::Alert => send_card(agent, targets, &alert(), &[], Status::Bad),
+        Transition::Recovered => send_card(agent, targets, &recovered(), &[], Status::Good),
         Transition::Nothing => {}
     }
 }
@@ -435,7 +535,7 @@ fn main() {
                 let failing: HashSet<String> = failing.into_iter().collect();
                 let new: Vec<String> = failing.difference(&failed_seen).cloned().collect();
                 for unit in new {
-                    send_message(&agent, &targets, &[format!("⚠️ **Service failed** on {server}: `{unit}`")], true);
+                    send_card(&agent, &targets, &format!("⚠️ **Service failed** on {server}: `{unit}`"), &[], Status::Bad);
                 }
                 failed_seen = failing;
             }
@@ -443,8 +543,8 @@ fn main() {
             let current = checks::logins();
             for login in current.iter().filter(|l| !logins_seen.contains(&l.key)) {
                 let from = if login.from.is_empty() { String::new() } else { format!(" from {}", login.from) };
-                send_message(&agent, &targets,
-                    &[format!("🔐 **Login** on {server}: {} on `{}`{from}", login.user, login.tty)], false);
+                send_card(&agent, &targets,
+                    &format!("🔐 **Login** on {server}: {} on `{}`{from}", login.user, login.tty), &[], Status::Good);
             }
             logins_seen = current.into_iter().map(|l| l.key).collect();
         }
@@ -453,7 +553,6 @@ fn main() {
         if Local::now() >= next_report {
             let total = sys.total_memory();
             let mut lines = vec![
-                title.clone(),
                 format!("Max RAM: {:.1} of {:.1} GB ({:.0}%)", gb(max_ram), gb(total), pct(max_ram, total)),
             ];
             let load = load_text();
@@ -498,7 +597,9 @@ fn main() {
                 lines.push(format!("… and {} more disks", watched.len() - MAX_DISK_LINES));
             }
 
-            send_message(&agent, &targets, &lines, false);
+            // Yellow when something needs a look: a warning or a bold (problem) value.
+            let status = if lines.iter().any(|l| l.contains("⚠️") || l.contains("**")) { Status::Warn } else { Status::Good };
+            send_card(&agent, &targets, &title, &lines, status);
             max_ram = 0;
             next_report = next_report_after(Local::now(), report_at);
         }
