@@ -598,7 +598,18 @@ fn main() {
             }
 
             // Yellow when something needs a look: a warning or a bold (problem) value.
-            let status = if lines.iter().any(|l| l.contains("⚠️") || l.contains("**")) { Status::Warn } else { Status::Good };
+            // The lines behind it are listed first, so it's clear why the colour is yellow.
+            let problems: Vec<String> = lines.iter()
+                .filter(|l| l.contains("⚠️") || l.contains("**"))
+                .map(|l| match l.split_once(": ") {
+                    Some((name, _)) => plain(name),
+                    None => clip(plain(l), 60),
+                })
+                .collect();
+            let status = if problems.is_empty() { Status::Good } else { Status::Warn };
+            if !problems.is_empty() {
+                lines.insert(0, format!("Needs a look: {}", problems.join(", ")));
+            }
             send_card(&agent, &targets, &title, &lines, status);
             max_ram = 0;
             next_report = next_report_after(Local::now(), report_at);
